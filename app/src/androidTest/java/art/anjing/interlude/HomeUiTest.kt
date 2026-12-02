@@ -3,20 +3,16 @@ package art.anjing.interlude
 import android.content.Intent
 import android.os.SystemClock
 import android.view.KeyEvent
-import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import art.anjing.interlude.system.TvActions
-import art.anjing.interlude.ui.HomeScreen
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,16 +21,8 @@ import org.junit.runner.RunWith
 class HomeUiTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
-    private fun model() = ViewModelProvider(compose.activity)[HomeViewModel::class.java]
-
-    private fun awaitApps(): HomeState {
-        compose.waitUntil(10_000) { model().state.value.isLoaded }
-        compose.waitForIdle()
-        return model().state.value
-    }
-
     @Test fun firstAppReceivesInitialFocusAndDpadMovesBetweenTiles() {
-        val apps = awaitApps().visibleApps
+        val apps = compose.awaitApps().homeApps
         compose.appTile(apps.first().label).assertIsFocused()
         compose.onRoot().performKeyInput { pressKey(Key.DirectionRight) }
         compose.appTile(apps[1].label).assertIsFocused()
@@ -47,25 +35,21 @@ class HomeUiTest {
     }
 
     @Test fun gridUsesFiveColumnsAndDpadReachesTheThirdRow() {
-        val template = awaitApps().apps.first()
+        val template = compose.awaitApps().apps.first()
         val apps = List(11) { template.copy(id = "grid-$it", label = "Grid$it") }
-        compose.runOnUiThread {
-            compose.activity.setContent {
-                HomeScreen(
-                    state = HomeState(apps = apps, isLoaded = true, pendingFocusId = apps.first().id),
-                    actions = TvActions(compose.activity), networkCapabilities = null,
-                    onFocus = {}, onHidden = { _, _ -> }, onToggleHidden = {},
-                    onOpen = {},
-                )
-            }
+        compose.setHomeContent {
+            HomeState(
+                catalog = CatalogState(apps = apps),
+                isLoaded = true,
+                focusRequest = FocusRequest(FocusTarget.App(apps.first().id), 1L),
+            )
         }
         compose.waitForIdle()
-        val firstRow = (0..4).map {
-            compose.appTile("Grid$it").fetchSemanticsNode().boundsInRoot
-        }
+        val firstRow = (0..4).map { compose.appTile("Grid$it").fetchSemanticsNode().boundsInRoot }
         assertTrue(firstRow.maxOf { it.top } - firstRow.minOf { it.top } < 30f)
-        val secondRow = compose.appTile("Grid5").fetchSemanticsNode().boundsInRoot
-        assertTrue(secondRow.top > firstRow.maxOf { it.bottom })
+        val settingsRight = compose.onNodeWithContentDescription("Settings").fetchSemanticsNode().boundsInRoot.right
+        assertEquals(settingsRight, firstRow.last().right, 2f)
+        assertTrue(compose.appTile("Grid5").fetchSemanticsNode().boundsInRoot.top > firstRow.maxOf { it.bottom })
         compose.appTile("Grid0").assertIsFocused()
         compose.onAllNodesWithText("Grid0").assertCountEquals(1)
         compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
@@ -74,16 +58,44 @@ class HomeUiTest {
         compose.appTile("Grid10").assertIsFocused()
     }
 
+    @Test fun scrollingUpKeepsFocusedTileBelowTopFade() {
+        val template = compose.awaitApps().apps.first()
+        val apps = List(20) { template.copy(id = "scroll-$it", label = "Scroll$it") }
+        compose.setHomeContent {
+            HomeState(
+                catalog = CatalogState(apps = apps),
+                isLoaded = true,
+                focusRequest = FocusRequest(FocusTarget.App(apps.first().id), 1L),
+            )
+        }
+        compose.waitForIdle()
+        val firstRowTop = compose.appTile("Scroll1").fetchSemanticsNode().boundsInRoot.top
+        repeat(3) {
+            compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+            compose.waitForIdle()
+        }
+        compose.appTile("Scroll15").assertIsFocused()
+        repeat(2) {
+            compose.onRoot().performKeyInput { pressKey(Key.DirectionUp) }
+            compose.waitForIdle()
+        }
+        compose.appTile("Scroll5").assertIsFocused()
+        val focusedTop = compose.appTile("Scroll5").fetchSemanticsNode().boundsInRoot.top
+        assertTrue("Focused tile scrolled into top fade ($focusedTop < $firstRowTop)", focusedTop >= firstRowTop - 20f)
+    }
+
     @Test fun homeIntentResetsFocusButRefreshPreservesFocusedApp() {
-        val apps = awaitApps().visibleApps
+        val apps = compose.awaitApps().homeApps
         compose.onRoot().performKeyInput { pressKey(Key.DirectionRight) }
-        compose.runOnUiThread { model().refresh() }
+        compose.runOnUiThread { compose.model().refresh() }
         compose.waitForIdle()
         compose.appTile(apps[1].label).assertIsFocused()
         compose.runOnUiThread {
-            compose.activity.startActivity(Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_HOME).setClass(compose.activity, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            compose.activity.startActivity(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                    .setClass(compose.activity, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
         }
         compose.waitUntil(5_000) {
             compose.onAllNodes(hasContentDescription("Open ${apps.first().label}") and isFocused())
@@ -94,46 +106,49 @@ class HomeUiTest {
     }
 
     @Test fun hiddenSectionStartsItsOwnRowAtFiveColumnBoundaries() {
-        val template = awaitApps().apps.first()
+        val template = compose.awaitApps().apps.first()
         val state = mutableStateOf(HomeState())
-        compose.runOnUiThread {
-            compose.activity.setContent {
-                HomeScreen(state.value, TvActions(compose.activity), null,
-                    {}, { _, _ -> }, {}, {})
-            }
-        }
+        compose.setHomeContent { state.value }
+        var requestId = 0L
+        var emptyHomeFirstTop: Float? = null
         for (normalCount in listOf(0, 1, 5, 6)) {
             val apps = List(normalCount + 2) { template.copy(id = "section-$it", label = "Section$it") }
             compose.runOnUiThread {
-                state.value = HomeState(apps = apps, isLoaded = true,
-                    hiddenIds = apps.takeLast(2).map { it.id }.toSet(), showHiddenApps = true,
-                    pendingFocusId = apps[normalCount].id)
+                state.value = HomeState(
+                    catalog = CatalogState(apps = apps, hiddenIds = apps.takeLast(2).map { it.id }.toSet(), showHiddenApps = true),
+                    isLoaded = true,
+                    focusRequest = FocusRequest(FocusTarget.App(apps[normalCount].id), ++requestId),
+                )
             }
             compose.waitForIdle()
             val firstHidden = compose.appTile("Section$normalCount")
             firstHidden.assertIsFocused()
             if (normalCount == 0) {
+                emptyHomeFirstTop = firstHidden.fetchSemanticsNode().boundsInRoot.top
                 compose.onRoot().performKeyInput { pressKey(Key.DirectionUp) }
                 compose.onNodeWithContentDescription("Inputs").assertIsFocused()
             } else {
-                val normalBounds = compose.appTile("Section${normalCount - 1}")
-                    .fetchSemanticsNode().boundsInRoot
+                if (normalCount == 1) {
+                    val firstHomeTop = compose.appTile("Section0").fetchSemanticsNode().boundsInRoot.top
+                    assertTrue(emptyHomeFirstTop!! <= firstHomeTop && firstHomeTop - emptyHomeFirstTop < 20f)
+                }
+                val normalBounds = compose.appTile("Section${normalCount - 1}").fetchSemanticsNode().boundsInRoot
                 assertTrue(firstHidden.fetchSemanticsNode().boundsInRoot.top > normalBounds.bottom)
             }
         }
     }
 
     @Test fun restoringHiddenTileFromBelowTheViewportReturnsFocusToTheFirstRow() {
-        val template = awaitApps().apps.first()
+        val template = compose.awaitApps().apps.first()
         val apps = List(21) { template.copy(id = "restore-$it", label = "Restore$it") }
-        val state = mutableStateOf(HomeState(apps = apps, isLoaded = true,
-            hiddenIds = setOf(apps.first().id), showHiddenApps = true, pendingFocusId = apps[1].id))
-        compose.runOnUiThread {
-            compose.activity.setContent {
-                HomeScreen(state.value, TvActions(compose.activity), null,
-                    {}, { _, _ -> }, {}, {})
-            }
-        }
+        val state = mutableStateOf(
+            HomeState(
+                catalog = CatalogState(apps = apps, hiddenIds = setOf(apps.first().id), showHiddenApps = true),
+                isLoaded = true,
+                focusRequest = FocusRequest(FocusTarget.App(apps[1].id), 1L),
+            )
+        )
+        compose.setHomeContent { state.value }
         compose.waitForIdle()
         repeat(4) {
             compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
@@ -141,8 +156,11 @@ class HomeUiTest {
         }
         compose.appTile("Restore0").assertIsFocused()
         compose.runOnUiThread {
-            state.value = state.value.copy(hiddenIds = emptySet(), showHiddenApps = false,
-                focusedId = apps.first().id, pendingFocusId = apps.first().id)
+            state.value = state.value.copy(
+                catalog = CatalogState(apps = apps),
+                focused = FocusTarget.App(apps.first().id),
+                focusRequest = FocusRequest(FocusTarget.App(apps.first().id), 2L),
+            )
         }
         compose.waitForIdle()
         compose.appTile("Restore0").assertIsFocused().assertIsDisplayed()
@@ -152,21 +170,24 @@ class HomeUiTest {
     }
 
     @Test fun explicitRemovedTargetBelowViewportReceivesInitialFocusAndReturnsHome() {
-        val template = awaitApps().apps.first()
+        val template = compose.awaitApps().apps.first()
         val apps = List(22) { template.copy(id = "range-$it", label = "Range$it") }
-        val state = mutableStateOf(HomeState(apps = apps, isLoaded = true,
-            hiddenIds = setOf(apps.last().id), showHiddenApps = true, pendingFocusId = apps.last().id))
-        compose.runOnUiThread {
-            compose.activity.setContent {
-                HomeScreen(state.value, TvActions(compose.activity), null,
-                    {}, { _, _ -> }, {}, {})
-            }
-        }
+        val state = mutableStateOf(
+            HomeState(
+                catalog = CatalogState(apps = apps, hiddenIds = setOf(apps.last().id), showHiddenApps = true),
+                isLoaded = true,
+                focusRequest = FocusRequest(FocusTarget.App(apps.last().id), 1L),
+            )
+        )
+        compose.setHomeContent { state.value }
         compose.waitForIdle()
         compose.appTile(apps.last().label).assertIsFocused().assertIsDisplayed()
         compose.runOnUiThread {
-            state.value = state.value.copy(showHiddenApps = false,
-                focusedId = apps.last().id, pendingFocusId = apps.first().id)
+            state.value = state.value.copy(
+                catalog = state.value.catalog.copy(showHiddenApps = false),
+                focused = FocusTarget.App(apps.last().id),
+                focusRequest = FocusRequest(FocusTarget.App(apps.first().id), 2L),
+            )
         }
         compose.waitForIdle()
         compose.appTile(apps.first().label).assertIsFocused().assertIsDisplayed()
@@ -174,9 +195,9 @@ class HomeUiTest {
     }
 
     @Test fun ordinaryBackPreservesFocusAndRepeatedVisibilityUpdatesDoNotMoveIt() {
-        val apps = awaitApps().visibleApps
+        val apps = compose.awaitApps().homeApps
         compose.onRoot().performKeyInput { pressKey(Key.DirectionRight) }
-        compose.runOnUiThread { model().setHidden(apps.first().id, false) }
+        compose.runOnUiThread { compose.model().setHidden(apps.first().id, false) }
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         compose.waitForIdle()
         compose.appTile(apps[1].label).assertIsFocused()
@@ -184,33 +205,38 @@ class HomeUiTest {
     }
 
     @Test fun emptyHomeKeepsSettingsReachable() {
-        val before = awaitApps()
+        val before = compose.awaitApps()
         try {
-            compose.runOnUiThread { before.apps.forEach { model().setHidden(it.id, true) } }
+            compose.runOnUiThread { before.apps.forEach { compose.model().setHidden(it.id, true) } }
             compose.waitForIdle()
-            compose.onNodeWithText("No apps on the home screen").assertDoesNotExist()
-            assertEquals("@settings", model().state.value.focusedId)
+            assertEquals(FocusTarget.Settings, compose.model().state.value.focused)
+            compose.onRoot().performKeyInput { pressKey(Key.DirectionLeft); pressKey(Key.DirectionLeft) }
+            compose.onNodeWithContentDescription("Inputs").assertIsFocused()
+            compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+            compose.onNodeWithContentDescription("Inputs").assertIsFocused()
         } finally {
-            compose.runOnUiThread { before.apps.forEach { model().setHidden(it.id, it.id in before.hiddenIds) } }
+            compose.runOnUiThread { before.apps.forEach { compose.model().setHidden(it.id, it.id in before.hiddenIds) } }
         }
     }
 
     @Test fun resumeReordersRecentlyOpenedAppsEvenWithoutAStop() {
-        val app = awaitApps().apps.last()
+        val app = compose.awaitApps().apps.last()
         compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
-        compose.runOnUiThread { model().recordLaunch(app.id) }
+        compose.runOnUiThread { compose.model().recordLaunch(app.id) }
         compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
-        compose.waitUntil(5_000) { model().state.value.apps.firstOrNull()?.id == app.id }
+        compose.waitUntil(5_000) { compose.model().state.value.apps.firstOrNull()?.id == app.id }
     }
 
     @Test fun rapidHomeIntentsRestoreFocusAndAmbientAfterReturningFromSettings() {
-        val apps = awaitApps().visibleApps
+        val apps = compose.awaitApps().homeApps
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         fun home() {
             compose.runOnUiThread {
-                compose.activity.startActivity(Intent(Intent.ACTION_MAIN)
-                    .addCategory(Intent.CATEGORY_HOME).setClass(compose.activity, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                compose.activity.startActivity(
+                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                        .setClass(compose.activity, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
             }
         }
         home()
@@ -227,10 +253,7 @@ class HomeUiTest {
             compose.onRoot().performKeyInput { pressKey(Key.DirectionRight) }
             compose.runOnUiThread { homeActivity.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
             compose.waitUntil(5_000) { !homeActivity.hasWindowFocus() }
-            repeat(6) {
-                home()
-                SystemClock.sleep(50)
-            }
+            repeat(6) { home(); SystemClock.sleep(50) }
             compose.waitUntil(5_000) { homeActivity.hasWindowFocus() }
             compose.waitForIdle()
             compose.appTile(apps.first().label).assertIsFocused()
@@ -239,7 +262,6 @@ class HomeUiTest {
         val after = automation.takeScreenshot()
         var difference = 0L
         var samples = 0
-        // Sample empty background below the grid, excluding clock and tile animations.
         for (y in before.height * 9 / 10 until before.height step 8) {
             for (x in before.width / 10 until before.width / 2 step 8) {
                 val a = before.getPixel(x, y)
@@ -252,13 +274,11 @@ class HomeUiTest {
         }
         before.recycle()
         after.recycle()
-        val meanDifference = difference.toDouble() / samples
-        android.util.Log.i("InterludeBenchmark", "Rapid Home background mean channel difference=$meanDifference")
-        assertTrue("Ambient background changed after rapid Home presses: $meanDifference", meanDifference < 1.0)
+        assertTrue("Ambient background changed after rapid Home presses: ${difference.toDouble() / samples}", difference.toDouble() / samples < 1.0)
     }
 
     @Test fun inputActionOpensSystemPickerAndRestoresHeaderFocusOnBack() {
-        awaitApps()
+        compose.awaitApps()
         compose.waitUntil(5_000) { compose.activity.hasWindowFocus() }
         compose.onRoot().performKeyInput { pressKey(Key.DirectionUp); pressKey(Key.DirectionCenter) }
         compose.waitForIdle()

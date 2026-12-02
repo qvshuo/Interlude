@@ -26,7 +26,8 @@ class AppCatalogTest {
 
     @Test fun hiddenAppsAndRecentLaunchesSurviveCatalogRecreation() = runBlocking {
         val catalog = AppCatalog(context)
-        val app = catalog.load().first()
+        val loaded = catalog.load()
+        val app = catalog.ordered(loaded).last()
         val wasHidden = app.id in catalog.hiddenIds()
         try {
             catalog.setHidden(app.id, true)
@@ -34,6 +35,9 @@ class AppCatalogTest {
             catalog.setHidden(app.id, false)
             assertFalse(app.id in AppCatalog(context).hiddenIds())
             catalog.markOpened(app.id)
+            val reordered = catalog.ordered(loaded)
+            assertEquals(app.id, reordered.first().id)
+            assertSame(reordered, catalog.ordered(reordered))
             assertEquals(app.id, AppCatalog(context).ordered(catalog.load()).first().id)
         } finally {
             catalog.setHidden(app.id, wasHidden)
@@ -81,26 +85,22 @@ class AppCatalogTest {
         assertTrue(catalog.load().any { it.component == fixture })
     }
 
-    @Test fun legacyRecordsMigrateToPackageIdentityAndUninstalledRecordsAreRemoved() = runBlocking {
+    @Test fun uninstalledRecordsAreRemovedWhileInstalledRecordsSurvive() = runBlocking {
         val isolated = context.createDeviceProtectedStorageContext()
         val prefs = isolated.getSharedPreferences("apps", Context.MODE_PRIVATE)
         val app = AppCatalog(context).load().first()
-        val legacy = app.component.flattenToString()
         val removed = "art.anjing.interlude.missing.fixture"
         try {
             prefs.edit {
                 clear()
-                putStringSet("hidden", setOf(legacy, removed))
-                putLong("used:$legacy", 123L)
+                putStringSet("hidden", setOf(app.id, removed))
+                putLong("used:${app.id}", 123L)
                 putLong("used:$removed", 456L)
             }
             val catalog = AppCatalog(isolated)
             catalog.load()
-            assertEquals(app.component.packageName, app.id)
             assertTrue(app.id in catalog.hiddenIds())
             assertEquals(123L, prefs.getLong("used:${app.id}", 0))
-            catalog.load()
-            assertTrue(app.id in catalog.hiddenIds())
             assertFalse(removed in catalog.hiddenIds())
             assertFalse(prefs.contains("used:$removed"))
         } finally { prefs.edit { clear() } }

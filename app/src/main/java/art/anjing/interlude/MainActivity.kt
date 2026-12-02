@@ -1,5 +1,6 @@
 package art.anjing.interlude
 
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,25 +10,27 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import art.anjing.interlude.system.TvActions
+import art.anjing.interlude.data.AppEntry
+import art.anjing.interlude.ui.HomeActions
 import art.anjing.interlude.ui.HomeScreen
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: HomeViewModel
-    private lateinit var actions: TvActions
     private var feedback: Toast? = null
-    private var networkCapabilities by mutableStateOf<NetworkCapabilities?>(null)
+    private var networkStatus by mutableStateOf(NetworkStatus.Offline)
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_PACKAGE_REMOVED && intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
@@ -35,16 +38,18 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onLost(network: Network) { networkCapabilities = null }
+        override fun onLost(network: Network) {
+            networkStatus = NetworkStatus.Offline
+        }
+
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            networkCapabilities = caps
+            networkStatus = caps.toNetworkStatus()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         model = ViewModelProvider(this)[HomeViewModel::class.java]
-        actions = TvActions(this)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
@@ -52,17 +57,19 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
-            HomeScreen(state, actions, networkCapabilities, model::onFocusChanged, { id, hidden ->
-                val app = model.state.value.apps.firstOrNull { it.id == id }
-                if (app != null && (id in model.state.value.hiddenIds) != hidden) {
-                    model.setHidden(id, hidden)
-                    showFeedback("${if (hidden) "Removed from Home" else "Added to Home"}: ${app.label}")
-                }
-            }, {
-                if (!model.toggleHiddenApps()) showFeedback("All apps are already on Home")
-            }) { app ->
-                if (actions.openApp(app)) model.recordLaunch(app.id) else model.refresh(forceRefresh = true)
+            val actions = remember {
+                HomeActions(
+                    onFocus = model::onFocusChanged,
+                    onFocusRequestHandled = model::onFocusRequestHandled,
+                    onInputs = { launch(Intent("com.android.tv.action.VIEW_INPUTS")) },
+                    onNetwork = { if (!launch(Intent(Settings.ACTION_WIFI_SETTINGS))) launch(Intent(Settings.ACTION_SETTINGS)) },
+                    onSettings = { launch(Intent(Settings.ACTION_SETTINGS)) },
+                    onHidden = { id, hidden -> model.setHidden(id, hidden)?.let(::showFeedback) },
+                    onToggleHidden = { model.toggleHiddenApps()?.let(::showFeedback) },
+                    onOpen = { app -> if (openApp(app)) model.recordLaunch(app.id) else model.refresh(forceRefresh = true) },
+                )
             }
+            HomeScreen(state, networkStatus, actions)
         }
     }
 
@@ -73,10 +80,9 @@ class MainActivity : ComponentActivity() {
             addAction(Intent.ACTION_PACKAGE_REMOVED)
             addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
-        }, RECEIVER_EXPORTED)
+        }, RECEIVER_NOT_EXPORTED)
         val connectivity = getSystemService(ConnectivityManager::class.java)
-        networkCapabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
-        // Use callback snapshots on the UI thread; querying from callbacks races network changes.
+        networkStatus = connectivity.getNetworkCapabilities(connectivity.activeNetwork).toNetworkStatus()
         connectivity.registerDefaultNetworkCallback(networkCallback, Handler(mainLooper))
     }
 
@@ -97,8 +103,27 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    private fun openApp(app: AppEntry): Boolean = launch(
+        Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setComponent(app.component)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+    )
+
+    private fun launch(intent: Intent): Boolean = try {
+        startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) { false }
+    catch (_: SecurityException) { false }
+
     private fun showFeedback(message: String) {
         feedback?.cancel()
         feedback = Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).also { it.show() }
     }
+}
+
+private fun NetworkCapabilities?.toNetworkStatus(): NetworkStatus = when {
+    this == null -> NetworkStatus.Offline
+    hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkStatus.Ethernet
+    else -> NetworkStatus.Wifi
 }
